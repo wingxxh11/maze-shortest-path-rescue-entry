@@ -8,9 +8,17 @@ Method dispatch, cheapest first:
   * a monotone (only-toward-E) reachability sweep over row bitsets
     proves the Manhattan distance when such a path exists, which is
     then optimal;
+  * a room-lattice bidirectional BFS stepping two cells at a time
+    when pillar cells are all wall and junctions are frequent
+    (looped lattice mazes);
   * a chain-run Dijkstra when junctions are rare (serpentines);
-  * a bucket A* with a small excess cap and a pop budget, or a
-    bidirectional list BFS on a padded byte grid.
+  * a bucket A* with a small excess cap and a pop budget scaled by
+    the Manhattan distance, skipped when the Manhattan distance is
+    large relative to the grid (serpentines, where it only aborts);
+  * a bidirectional BFS on a padded grid, list-backed for fast
+    indexing on large explorations, bytearray-backed when the
+    reachable component is likely tiny (dense no-path mazes) or
+    the grid is huge and dense (cache pressure).
 """
 
 import heapq
@@ -46,11 +54,14 @@ def monotone(lines, sr, sc, er, ec):
             step = 1
             while step < cols:
                 if dc > 0:
-                    x |= (x >> step) & mask
+                    y = x | ((x >> step) & mask)
                     mask &= mask >> step
                 else:
-                    x |= (x << step) & mask
+                    y = x | ((x << step) & mask)
                     mask &= mask << step
+                if y == x:
+                    break
+                x = y
                 step <<= 1
             reach = x
         if r == er:
@@ -152,6 +163,100 @@ def bidir_list(grid, width, start, goal):
                     append(q)
             front_b = nxt
             dist_b += 1
+    return -1
+
+
+def bidir_grid(grid, width, start, goal, convert_after=None):
+    """Bidirectional BFS like bidir_list, common case first.
+
+    With convert_after set, the grid starts as a bytearray (cheap
+    to build, best when the reachable component is tiny) and is
+    converted to a list once that many cells have been expanded
+    (list indexing is faster on large explorations).
+    """
+    grid[start] = 1
+    grid[goal] = 2
+    front_a = [start]
+    front_b = [goal]
+    dist_a = 0
+    dist_b = 0
+    expanded = 0
+    w = width
+    g = grid
+    while front_a and front_b:
+        if convert_after is not None and expanded > convert_after \
+                and type(g) is bytearray:
+            g = list(g)
+        if len(front_a) <= len(front_b):
+            dist_a += 1
+            expanded += len(front_a)
+            nxt = []
+            append = nxt.append
+            for p in front_a:
+                q = p - 1
+                v = g[q]
+                if v == 46:
+                    g[q] = 1
+                    append(q)
+                elif v == 2:
+                    return dist_a + dist_b
+                q = p + 1
+                v = g[q]
+                if v == 46:
+                    g[q] = 1
+                    append(q)
+                elif v == 2:
+                    return dist_a + dist_b
+                q = p - w
+                v = g[q]
+                if v == 46:
+                    g[q] = 1
+                    append(q)
+                elif v == 2:
+                    return dist_a + dist_b
+                q = p + w
+                v = g[q]
+                if v == 46:
+                    g[q] = 1
+                    append(q)
+                elif v == 2:
+                    return dist_a + dist_b
+            front_a = nxt
+        else:
+            dist_b += 1
+            expanded += len(front_b)
+            nxt = []
+            append = nxt.append
+            for p in front_b:
+                q = p - 1
+                v = g[q]
+                if v == 46:
+                    g[q] = 2
+                    append(q)
+                elif v == 1:
+                    return dist_a + dist_b
+                q = p + 1
+                v = g[q]
+                if v == 46:
+                    g[q] = 2
+                    append(q)
+                elif v == 1:
+                    return dist_a + dist_b
+                q = p - w
+                v = g[q]
+                if v == 46:
+                    g[q] = 2
+                    append(q)
+                elif v == 1:
+                    return dist_a + dist_b
+                q = p + w
+                v = g[q]
+                if v == 46:
+                    g[q] = 2
+                    append(q)
+                elif v == 1:
+                    return dist_a + dist_b
+            front_b = nxt
     return -1
 
 
@@ -370,6 +475,172 @@ def chain_dijkstra(lines, rows, cols, sr, sc, er, ec, masks):
     return -1
 
 
+def lattice_phase(lines, rows):
+    """Room parity (pr, pc) if pillar cells are all wall and room
+    cells all open, else None.  Full verification, C-speed slices."""
+    for pr in (0, 1):
+        for pc in (0, 1):
+            ok = True
+            for r in range(pr ^ 1, rows, 2):
+                if lines[r][pc ^ 1::2].strip(b"#"):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for r in range(pr, rows, 2):
+                if 35 in lines[r][pc::2]:
+                    ok = False
+                    break
+            if ok:
+                return pr, pc
+    return None
+
+
+def phase_sample_ok(lines, rows):
+    """Cheap sampled lattice check before paying full verification."""
+    step = max(2, rows // 8)
+    step += step & 1
+    for pr in (0, 1):
+        for pc in (0, 1):
+            ok = True
+            for r in range(pr ^ 1, rows, step):
+                if lines[r][pc ^ 1::2].strip(b"#"):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for r in range(pr, rows, step):
+                if 35 in lines[r][pc::2]:
+                    ok = False
+                    break
+            if ok:
+                return True
+    return False
+
+
+def room_bidir(lines, rows, cols, sr, sc, er, ec):
+    """Bidirectional BFS over rooms of a lattice maze, two cells
+    per step through corridor cells.  Returns None when the maze
+    is not a lattice maze.  S/E may sit in a corridor cell: they
+    attach to neighbouring rooms at offset 1, and each side keeps
+    its offset-1 frontier parked behind the offset-0 frontier so
+    levels always expand in distance order without sorting."""
+    ph = lattice_phase(lines, rows)
+    if ph is None:
+        return None
+    pr, pc = ph
+    nr = (rows - pr + 1) // 2
+    nc = (cols - pc + 1) // 2
+    width = nc + 2
+    # Corridor-open bytes aligned to padded room index: left[u] is
+    # the corridor between room u and u-1, up[u] between u and u-W.
+    left = bytearray(width * (nr + 2))
+    up = bytearray(width * (nr + 2))
+    for i in range(nr):
+        r = pr + 2 * i
+        base = (i + 1) * width + 1
+        seg = lines[r][pc + 1::2]
+        left[base + 1:base + 1 + len(seg)] = seg
+        if i:
+            seg2 = lines[r - 1][pc::2]
+            up[base:base + len(seg2)] = seg2
+    state = bytearray(width * (nr + 2))
+    for i in range(nr + 2):
+        state[i * width] = 3
+        state[i * width + width - 1] = 3
+    state[:width] = b"\x03" * width
+    state[-width:] = b"\x03" * width
+    dist = [-1] * (width * (nr + 2))
+
+    def attach(r, c):
+        if (r & 1) == pr and (c & 1) == pc:
+            return [(((r - pr) // 2 + 1) * width + (c - pc) // 2 + 1, 0)]
+        out = []
+        for rr, cc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if 0 <= rr < rows and 0 <= cc < cols and (rr & 1) == pr \
+                    and (cc & 1) == pc and lines[rr][cc] != 35:
+                out.append((((rr - pr) // 2 + 1) * width
+                            + (cc - pc) // 2 + 1, 1))
+        return out
+
+    # side = [dist, front, pending_dist, pending_front]
+    sides = []
+    for mark, (r, c) in ((1, (sr, sc)), (2, (er, ec))):
+        groups = {}
+        for idx, off in attach(r, c):
+            if state[idx] == 3 - mark:
+                return off + dist[idx]
+            if state[idx] != mark:
+                state[idx] = mark
+                dist[idx] = off
+                groups.setdefault(off, []).append(idx)
+        items = sorted(groups.items())
+        if not items:
+            return -1
+        if len(items) == 1:
+            sides.append([items[0][0], items[0][1], -1, None])
+        else:
+            sides.append([items[0][0], items[0][1],
+                          items[1][0], items[1][1]])
+    while sides[0][1] and sides[1][1]:
+        da, fa = sides[0][0], sides[0][1]
+        db, fb = sides[1][0], sides[1][1]
+        if da < db or (da == db and len(fa) <= len(fb)):
+            side, mark, d, front = 0, 1, da, fa
+        else:
+            side, mark, d, front = 1, 2, db, fb
+        other = 3 - mark
+        nd = d + 2
+        nxt = []
+        append = nxt.append
+        for u in front:
+            if left[u] != 35:
+                v = u - 1
+                s = state[v]
+                if s == other:
+                    return nd + dist[v]
+                if not s:
+                    state[v] = mark
+                    dist[v] = nd
+                    append(v)
+            if left[u + 1] != 35:
+                v = u + 1
+                s = state[v]
+                if s == other:
+                    return nd + dist[v]
+                if not s:
+                    state[v] = mark
+                    dist[v] = nd
+                    append(v)
+            if up[u] != 35:
+                v = u - width
+                s = state[v]
+                if s == other:
+                    return nd + dist[v]
+                if not s:
+                    state[v] = mark
+                    dist[v] = nd
+                    append(v)
+            if up[u + width] != 35:
+                v = u + width
+                s = state[v]
+                if s == other:
+                    return nd + dist[v]
+                if not s:
+                    state[v] = mark
+                    dist[v] = nd
+                    append(v)
+        sd = sides[side]
+        if sd[3] is not None and sd[2] < nd:
+            sd[0], sd[1], sd[2], sd[3] = sd[2], sd[3], nd, nxt
+        elif sd[3] is not None and sd[2] == nd:
+            sd[3].extend(nxt)
+            sd[0], sd[1], sd[2], sd[3] = sd[2], sd[3], -1, None
+        else:
+            sd[0], sd[1] = nd, nxt
+    return -1
+
+
 def solve(maze):
     lines = maze.split(b"\n")
     rows = len(lines)
@@ -403,20 +674,26 @@ def solve(maze):
     if monotone(lines, sr, sc, er, ec):
         return manh
 
-    # A full wall column between S and E also blocks every path:
-    # OR every row mask and look for a zero bit between the columns.
+    # A full wall column between S and E also blocks every path.
+    # Candidate columns come from OR-ing sampled row masks (a full
+    # wall column is wall in the sample too); each candidate is
+    # then verified against the whole column at C speed.
     if sc != ec and cells >= 20000 and density <= 0.30:
         any_open = 0
-        for mask in row_masks(lines):
-            any_open |= mask
+        for line in sampled:
+            any_open |= int(line[::-1].translate(_BITS), 2)
         lo, hi = (sc, ec) if sc < ec else (ec, sc)
-        between = (any_open >> (lo + 1)) & ((1 << (hi - lo - 1)) - 1) \
-            if hi - lo > 1 else 1
-        if between != (1 << (hi - lo - 1)) - 1:
-            return -1
+        for c in range(lo + 1, hi):
+            if not (any_open >> c) & 1:
+                col = maze[c::cols + 1]
+                if 46 not in col and 83 not in col and 69 not in col:
+                    return -1
 
     # Serpentine-like grids have almost no junctions; compress them.
-    # Sample rows first so perfect/looped mazes abort cheaply.
+    # Sample rows first so perfect/looped mazes abort cheaply.  The
+    # sampled junction ratio also steers the room search and the
+    # final grid representation.
+    jratio = 0.0
     if cells >= 8000 and density >= 0.42:
         step = max(1, rows // 24)
         sample = list(range(0, rows, step))
@@ -431,23 +708,44 @@ def solve(maze):
             c = (o << 1) & o
             d = (o >> 1) & o
             count += ((a & b & (c | d)) | (c & d & (a | b))).bit_count()
+        jratio = count * rows / len(sample) / cells
         if count * rows // len(sample) <= cells // 200:
             masks = row_masks(lines)
             if junction_count(masks, rows) <= cells // 100:
                 return chain_dijkstra(lines, rows, cols, sr, sc, er, ec,
                                       masks)
+        elif cells >= 20000 and density <= 0.55 and jratio >= 0.035 \
+                and phase_sample_ok(lines, rows):
+            # Looped lattice maze: room steps halve the frontier
+            # work.  Perfect mazes (jratio ~0.025) stay cell-wise.
+            got = room_bidir(lines, rows, cols, sr, sc, er, ec)
+            if got is not None:
+                return got
 
     grid, width = padded(lines, rows, cols)
     start = (sr + 1) * width + sc + 1
     goal = (er + 1) * width + ec + 1
 
-    if cells >= 20000 and manh >= 80 and 0.08 <= density <= 0.40:
+    # Bucket A* only where it can finish: serpentine-like shapes
+    # (Manhattan distance large against the grid) only burn the
+    # abort budget, so they go straight to bidirectional BFS.
+    if cells >= 20000 and manh >= 80 and 0.08 <= density <= 0.40 \
+            and manh * manh <= 2 * cells:
         got = bucket_astar(grid, width, start, goal, er, ec, manh,
-                           excess=60, budget=min(30000, cells // 4))
+                           excess=60,
+                           budget=min(30000, max(4000, manh * 24)))
         if got is not None:
             return got
+        # A* left the grid unmutated; reuse it list-backed.
+        return bidir_grid(list(grid), width, start, goal)
 
-    return bidir_list(grid, width, start, goal)
+    if density >= 0.50 and jratio >= 0.035:
+        # Dense, junction-rich: the component is usually tiny and
+        # a list conversion would cost more than the search.
+        return bidir_grid(grid, width, start, goal, convert_after=20000)
+    if cells >= 250000 and density >= 0.42:
+        return bidir_grid(grid, width, start, goal)
+    return bidir_grid(list(grid), width, start, goal)
 
 
 def main():
